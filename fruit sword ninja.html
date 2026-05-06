@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Sword Ninja</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #111;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: white;
+        }
+        #videoElement {
+            display: none; /* Hidden, we draw the video to the canvas */
+        }
+        #gameCanvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 1;
+            /* Flip horizontally so it acts like a mirror */
+            transform: scaleX(-1); 
+        }
+        #uiLayer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 2;
+            pointer-events: none; /* Let clicks pass through */
+        }
+        .hud {
+            position: absolute;
+            top: 20px;
+            font-size: 32px;
+            font-weight: bold;
+            text-shadow: 0 0 10px #00ffcc;
+        }
+        #scoreDisplay { left: 20px; }
+        #comboDisplay { right: 20px; color: #ff0055; text-shadow: 0 0 10px #ff0055;}
+        
+        #startBtn {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 20px 40px;
+            font-size: 24px;
+            background: #00ffcc;
+            color: #000;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            pointer-events: auto;
+            box-shadow: 0 0 20px #00ffcc;
+            font-weight: bold;
+            transition: 0.2s;
+        }
+        #startBtn:hover {
+            background: #fff;
+            box-shadow: 0 0 30px #fff;
+        }
+        #loadingText {
+            position: absolute;
+            top: 60%;
+            left: 50%;
+            transform: translateX(-50%);
+            display: none;
+            font-size: 18px;
+        }
+    </style>
+</head>
+<body>
+
+    <video id="videoElement" autoplay playsinline></video>
+    
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="uiLayer">
+        <div id="scoreDisplay">Score: <span id="scoreVal">0</span></div>
+        <div id="comboDisplay">Combo: x<span id="comboVal">1</span></div>
+        <button id="startBtn">START GAME</button>
+        <div id="loadingText">Initializing Tracking AI...</div>
+    </div>
+
+    <script>
+        // --- 1. Setup Canvas and Game Variables ---
+        const videoElement = document.getElementById('videoElement');
+        const canvasElement = document.getElementById('gameCanvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const scoreVal = document.getElementById('scoreVal');
+        const comboVal = document.getElementById('comboVal');
+        const startBtn = document.getElementById('startBtn');
+        const loadingText = document.getElementById('loadingText');
+
+        let width = window.innerWidth;
+        let height = window.innerHeight;
+        canvasElement.width = width;
+        canvasElement.height = height;
+
+        window.addEventListener('resize', () => {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            canvasElement.width = width;
+            canvasElement.height = height;
+        });
+
+        // Game State
+        let isPlaying = false;
+        let score = 0;
+        let combo = 1;
+        let targets = [];
+        let particles = [];
+        let handLine = null; // Stores the current sword coordinates
+
+        // --- 2. Physics & Game Objects ---
+        class Target {
+            constructor() {
+                this.x = Math.random() * (width - 100) + 50;
+                this.y = height + 50;
+                this.vx = (Math.random() - 0.5) * 8; // Arc left/right
+                this.vy = -(Math.random() * 8 + 15); // Upward velocity
+                this.radius = 40;
+                this.gravity = 0.3;
+                // You can swap these colors for an anime aesthetic (e.g., cursed energy colors)
+                this.color = `hsl(${Math.random() * 360}, 80%, 50%)`; 
+                this.active = true;
+            }
+
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.vy += this.gravity;
+                // Remove if it falls off screen
+                if (this.y > height + 100) {
+                    this.active = false;
+                    combo = 1; // Break combo
+                    updateHUD();
+                }
+            }
+
+            draw(ctx) {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.fillStyle = this.color;
+                ctx.fill();
+                ctx.lineWidth = 4;
+                ctx.strokeStyle = "white";
+                ctx.stroke();
+            }
+        }
+
+        class Particle {
+            constructor(x, y, color) {
+                this.x = x;
+                this.y = y;
+                this.vx = (Math.random() - 0.5) * 20;
+                this.vy = (Math.random() - 0.5) * 20;
+                this.radius = Math.random() * 8 + 2;
+                this.color = color;
+                this.life = 1.0;
+                this.decay = Math.random() * 0.03 + 0.02;
+            }
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.life -= this.decay;
+            }
+            draw(ctx) {
+                ctx.globalAlpha = this.life;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.fillStyle = this.color;
+                ctx.fill();
+                ctx.globalAlpha = 1.0;
+            }
+        }
+
+        function updateHUD() {
+            scoreVal.innerText = score;
+            comboVal.innerText = combo;
+        }
+
+        // --- 3. Collision Math (Line to Circle) ---
+        function checkSlice(lineA, lineB, circle) {
+            // Vector from A to B
+            const abx = lineB.x - lineA.x;
+            const aby = lineB.y - lineA.y;
+            // Vector from A to Circle Center
+            const acx = circle.x - lineA.x;
+            const acy = circle.y - lineA.y;
+
+            // Project AC onto AB to find closest point on line
+            let t = (acx * abx + acy * aby) / (abx * abx + aby * aby);
+            
+            // Clamp t to line segment bounds [0, 1]
+            t = Math.max(0, Math.min(1, t));
+            
+            // Closest point coordinates
+            const closestX = lineA.x + t * abx;
+            const closestY = lineA.y + t * aby;
+
+            // Distance from closest point to circle center
+            const dx = circle.x - closestX;
+            const dy = circle.y - closestY;
+            const distance = Math.sqrt(dx * dx + dy * dy);
+
+            return distance < circle.radius;
+        }
+
+        // --- 4. Main Game Loop ---
+        function gameLoop() {
+            if (!isPlaying) return;
+
+            // Clear canvas, but keep previous frame faintly for motion blur
+            canvasCtx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+            canvasCtx.fillRect(0, 0, width, height);
+
+            // Draw video feed flipped
+            canvasCtx.save();
+            canvasCtx.globalAlpha = 0.6; // Slightly transparent camera
+            canvasCtx.drawImage(videoElement, 0, 0, width, height);
+            canvasCtx.restore();
+
+            // Spawn Targets randomly
+            if (Math.random() < 0.03) targets.push(new Target());
+
+            // Update and Draw Targets
+            for (let i = targets.length - 1; i >= 0; i--) {
+                let t = targets[i];
+                t.update();
+                t.draw(canvasCtx);
+
+                // Check Slicing
+                if (handLine && t.active) {
+                    if (checkSlice(handLine.A, handLine.B, t)) {
+                        t.active = false;
+                        score += 10 * combo;
+                        combo++;
+                        updateHUD();
+                        
+                        // Explosion particles
+                        for(let p=0; p<15; p++) particles.push(new Particle(t.x, t.y, t.color));
+                        targets.splice(i, 1);
+                    }
+                }
+                if (!t.active && targets[i]) targets.splice(i, 1);
+            }
+
+            // Update and Draw Particles
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.update();
+                p.draw(canvasCtx);
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+
+            // Draw the Sword Blade
+            if (handLine) {
+                canvasCtx.beginPath();
+                canvasCtx.moveTo(handLine.A.x, handLine.A.y);
+                canvasCtx.lineTo(handLine.B.x, handLine.B.y);
+                canvasCtx.lineWidth = 15;
+                canvasCtx.strokeStyle = "#00ffcc"; // Neon cyan blade
+                canvasCtx.lineCap = "round";
+                canvasCtx.shadowBlur = 30;
+                canvasCtx.shadowColor = "#00ffcc";
+                canvasCtx.stroke();
+                canvasCtx.shadowBlur = 0; // reset
+            }
+
+            requestAnimationFrame(gameLoop);
+        }
+
+        // --- 5. MediaPipe AI Integration ---
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Landmark 0 = Wrist, Landmark 9 = Middle Finger Knuckle
+                const wrist = landmarks[0];
+                const knuckle = landmarks[9];
+
+                // Convert normalized coordinates (0-1) to pixel coordinates
+                // Note: X is flipped here because canvas mirror transforms don't affect logic
+                const pxWrist = { x: (1 - wrist.x) * width, y: wrist.y * height };
+                const pxKnuckle = { x: (1 - knuckle.x) * width, y: knuckle.y * height };
+
+                // Extend the line to create a "blade" protruding from the hand
+                const extensionFactor = 4.0; // How long the sword is
+                const bladeTip = {
+                    x: pxWrist.x + (pxKnuckle.x - pxWrist.x) * extensionFactor,
+                    y: pxWrist.y + (pxKnuckle.y - pxWrist.y) * extensionFactor
+                };
+
+                handLine = { A: pxWrist, B: bladeTip };
+            } else {
+                handLine = null; // No hand detected
+            }
+        });
+
+        // --- 6. Camera & Init ---
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                if (isPlaying) {
+                    await hands.send({image: videoElement});
+                }
+            },
+            width: 1280,
+            height: 720
+        });
+
+        startBtn.addEventListener('click', () => {
+            startBtn.style.display = 'none';
+            loadingText.style.display = 'block';
+            
+            // Start Camera
+            camera.start().then(() => {
+                loadingText.style.display = 'none';
+                isPlaying = true;
+                gameLoop();
+            }).catch(err => {
+                loadingText.innerText = "Camera Access Denied or Failed.";
+                console.error(err);
+            });
+        });
+
+    </script>
+</body>
+</html>
